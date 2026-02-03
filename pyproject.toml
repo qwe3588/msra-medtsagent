@@ -6,7 +6,13 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "jupyter>=1.1.1",
-    "pandas>=3.0.0",
+    "medcat[spacy]>=2.2.0",
+    "pandas>=2.2.0,<3.0.0",
+    "python-dotenv>=1.0.0",
+    "networkx>=3.0",
+    "requests>=2.28",
+    "pyarrow>=23.0.0",
+    "matplotlib>=3.10.8",
 ]
 
 [[tool.uv.index]]
