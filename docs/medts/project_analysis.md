@@ -13,7 +13,7 @@
 | 模块 | 设计目标 | 一期计划状态 | 实际实现状态 |
 |------|---------|-------------|-------------|
 | **Module 1: 主动感知** | 高频时序信号 (ECG/ABP/SpO2) 的异常检测与特征提取 | ❌ 一期跳过 | ❌ 未实现 |
-| **Module 2: PTG 构建** | 层级化患者轨迹图谱 (含三类边) | ✅ 一期核心 | ✅ 已完成但有结构性问题 |
+| **Module 2: PTG 构建** | 层级化患者轨迹图谱 (含三类边) | ✅ 一期核心 | ✅ 已完成，结构性问题已全部修复 |
 | **Module 3: 迭代推理** | 假设-验证-调整闭环推理 | ✅ 一期核心 | ✅ 原型完成，50% 诊断覆盖率 |
 
 ### 1.2 实际项目结构
@@ -90,8 +90,8 @@ Patient 109 结构化数据 (patient_109.parquet + patient_109_meta.json)
 | **Lab 映射 (v1)** | ITEMID | `patient_109_loinc_hpo_mapping.csv` | 190 unique items → 135 mapped to LOINC → 943 HPO rows (旧版, 已废弃) |
 | **Lab 映射 (v2)** | ITEMID | `lab_abnormal.csv` + `lab_normal.csv` | 7340/7892 保留 (93.0%): 异常3575条(90HPO) + 正常3765条(含possible_hpo_abnormal, 98%覆盖) |
 | **本体图** | MONDO/ATC/LOINC/HPO | ontology graph | 1,381 nodes (Disease:128, Drug:512, Lab:442, Phenotype:299), 1,618 is_a edges |
-| **知识图** | PrimeKG | knowledge graph | 8,470 nodes (disease:2884, drug:3840, phenotype:1746), 250,637 edges |
-| **PTG** | 全部映射数据 | trajectory graph | 9,583 nodes (Visit:34, Dx:280, Rx:1680, Lab:7589), 27,376 edges |
+| **知识图** | PrimeKG | knowledge graph | 5,583 nodes (disease:2,884, drug:830, phenotype:1,746, gene:123), 31,473 edges (优化后: drug_drug/drug_effect 仅保留双端患者节点) |
+| **PTG** | 全部映射数据 | trajectory graph | 9,334 nodes (Visit:34, Dx:280, Rx:1,680, Lab:7,340), 24,299 edges (Type1:8,957, Type2:5,980, Type3:9,362), 181 连通分量 |
 | **推理** | PTG + MKG | reasoning state + report | 30 hypotheses, 7/30 命中, 6/12 诊断覆盖 (50%) |
 
 ---
@@ -128,15 +128,9 @@ Patient 109 结构化数据 (patient_109.parquet + patient_109_meta.json)
 
 **已知问题**：
 - 一个药物可能映射到**多个 ATC code**（不同治疗用途有不同分类）
-- `04-3_trajectory.ipynb` 中构建 PTG 时，**只取了 `atc_codes[0]`** 作为 `onto_node_id`，丢失了多 ATC 信息
+- ~~`04-3_trajectory.ipynb` 中构建 PTG 时，只取了 `atc_codes[0]` 作为 `onto_node_id`~~ ✅ 已修复: 现在使用 `onto_node_ids: List[str]` 保留全部 ATC codes (434 个节点有多 ATC)
 
-**代码定位**：`04-3_trajectory.ipynb` 中 Rx 节点构建逻辑
-```python
-# 问题：只取第一个 ATC code
-onto_node_id = drug_mapping.get(ndc, [None])[0]
-```
-
-**影响**：药物的 Type 2 边连接不完整，可能遗漏同类药物关联。
+**评估**：多 ATC 截断问题已解决，药物的 Type 2 边现在可以通过所有 ATC 编码找到同类药物关联。
 
 ---
 
@@ -273,47 +267,65 @@ onto_node_id = drug_mapping.get(ndc, [None])[0]
 - HPO 层级回答"这代表什么临床异常"（如 Abnormality of metabolism → Hyperglycemia）
 - 两者服务不同推理目的，详见方案 B (§5.2)
 
-#### 问题 2：instance_of 映射格式不一致 (保留)
+#### 问题 2：instance_of 映射格式不一致 (保留但不影响功能)
 
 - Disease: `mondo_id → str`
 - Drug: `drugbank_id → List[str]`
 - Lab/LOINC: `loinc_code → str`
 - Lab/HPO: `hpo_id → str`
 
-Drug 的多 ATC 映射在本体图中有保留，但在 PTG 构建时被截断为 `[0]`。
+~~Drug 的多 ATC 映射在本体图中有保留，但在 PTG 构建时被截断为 `[0]`~~ ✅ 已修复: PTG 中 Rx 节点现在使用 `onto_node_ids: List[str]` 保留全部 ATC codes。
 
 ---
 
-### 3.5 知识图构建 (`04-2_knowledge.ipynb`)
+### 3.5 知识图构建 (`04-2_knowledge.ipynb`) — ✅ 已优化
 
-**实现方式**：从 PrimeKG 提取患者相关的 1-hop 子图
+**实现方式**：从 PrimeKG 提取患者相关的 1-hop 子图，采用分层关系策略
 
-**当前状态**：✅ 完成且质量较好
+**当前状态**：✅ 完成，已优化 drug_drug/drug_effect 噪声问题
 
 **产出**：
-- 8,470 nodes (disease:2,884, drug:3,840, phenotype:1,746)
-- 250,637 edges
-- 9 种关系类型被选为 RELEVANT_RELATIONS
+- 5,583 nodes (disease:2,884, drug:830, phenotype:1,746, gene:123)
+- 31,473 edges (was 250,637, 降幅 87.4%)
+- 9 种关系类型，分为两组策略
 
-**关系分布**：
-| 关系 | 边数 | 说明 |
-|------|------|------|
-| drug_drug | 224,358 | 药物相互作用（占绝大多数） |
-| contraindication | 9,621 | 禁忌 |
-| disease_phenotype_positive | 7,349 | 疾病→阳性表型 |
-| indication | 3,044 | 适应症 |
-| phenotype_phenotype | 1,874 | 表型间关系 |
-| disease_disease | 1,403 | 疾病间关系 |
-| off-label use | 965 | 超说明书用药 |
-| drug_effect | 366 | 副作用 |
-| disease_phenotype_negative | 196 | 疾病→阴性表型 |
+**关系分层策略** (优化核心)：
 
-**已知问题**：
-- `drug_drug` 边占总边数的 89.5%，可能在推理时造成噪声
-- PrimeKG 中 phenotype 使用 HPO ID，Lab 节点需要正确的 HPO 映射才能有效连接
-- 当前 Lab 节点的 `primekg_id` 基于可能错误的 HPO 映射（见 3.3 节问题）
+| 策略组 | 关系类型 | 扩展方式 | 说明 |
+|---------|---------|---------|------|
+| **RELATIONS_WITH_EXPANSION** | disease_phenotype_positive, disease_phenotype_negative, indication, contraindication, off-label use, disease_disease, phenotype_phenotype | 邻居扩展 (1-hop) | 高价值关系，保留完整邻居信息 |
+| **RELATIONS_CORE_ONLY** | drug_drug, drug_effect | 仅保留双端均为患者节点的边 | 去噪：不再引入无关药物邻居 |
 
-**评估**：图谱构建本身完善，但其有效性高度依赖 Lab → HPO 映射质量。
+**优化前后对比**：
+| 指标 | 优化前 | 优化后 | 变化 |
+|------|--------|--------|------|
+| 总节点 | 8,470 | 5,583 | -34.1% |
+| 总边数 | 250,637 | 31,473 | -87.4% |
+| drug 节点 | 3,840 | 830 | -78.4% |
+| drug_drug 边 | 224,358 | 5,194 | -97.7% |
+| drug_effect 边 | 366 | 198 | -45.9% |
+| 文件大小 | >50MB | 7.9MB | -84% |
+
+**优化后关系分布**：
+| 关系 | 边数 | 占比 | 说明 |
+|------|------|------|------|
+| contraindication | 9,621 | 30.6% | 禁忌 (邻居扩展) |
+| disease_phenotype_positive | 7,349 | 23.3% | 疾病→阳性表型 |
+| drug_drug | 5,194 | 16.5% | 药物相互作用 (仅双端患者节点) |
+| indication | 3,044 | 9.7% | 适应症 |
+| phenotype_phenotype | 1,874 | 6.0% | 表型间关系 |
+| disease_disease | 1,403 | 4.5% | 疾病间关系 |
+| off-label use | 965 | 3.1% | 超说明书用药 |
+| drug_effect | 198 | 0.6% | 药物效应 (仅双端患者节点) |
+| disease_phenotype_negative | 196 | 0.6% | 疾病→阴性表型 |
+| **合计** | **31,473** (was 250,637) | | |
+
+**已解决问题**：
+- ✅ ~~`drug_drug` 边占总边数的 89.5%~~ → 优化后仅占 16.5%，去除无关药物邻居噪声
+- ✅ ~~Lab 节点 HPO 映射不准确~~ → 已通过 lab_v2 HPO 官方映射解决
+- ✅ 文件大小从 >50MB 降至 7.9MB，推理加载效率显著提升
+
+**评估**：图谱质量显著提升，关系分布均衡，与新版 Lab HPO 映射完全对接。
 
 ---
 
@@ -403,22 +415,22 @@ if common:
 | **P0-2** | 缺少异常方向判定（无 Reference Range） | Lab 异常锚点 → 假设生成准确性 | `03-3_lab_v2.ipynb` | ✅ 已解决: MIMIC-IV 参考范围 + 时代感知修正 (97.8% FLAG acc) + 四途径方向判定 (96.7% 覆盖) + border_20pct(18条) |
 | **P0-3** | 本体图缺少 HPO 子树 | Lab 的 Type 2 边无法基于表型关联 | `04-1_ontology.ipynb` | ✅ 已解决: HPO 第四子树 (299 nodes, 144 patient + 155 hierarchy), CUI mapping `lab`→`lab_loinc`+`lab_hpo` |
 
-### P1 — 结构性问题（显著影响质量）
+### P1 — 结构性问题（显著影响质量）— ✅ 全部已解决
 
-| # | 问题 | 影响范围 | 相关文件 |
-|---|------|---------|---------|
-| **P1-1** | Type 2 边仅覆盖 Dx 节点 | PTG 连通性和推理路径 | `04-3_trajectory.ipynb` |
-| **P1-2** | Type 2 共同祖先限制在同一 Visit | 跨时间关联缺失 | `04-3_trajectory.ipynb` |
-| **P1-3** | Drug 多 ATC 映射被截断 | Drug 的 Type 2/3 边不完整 | `04-3_trajectory.ipynb` |
-| **P1-4** | 共同祖先选择非确定性 | 结果不可复现 | `04-3_trajectory.ipynb` |
+| # | 问题 | 影响范围 | 相关文件 | 状态 |
+|---|------|---------|---------|------|
+| **P1-1** | Type 2 边仅覆盖 Dx 节点 | PTG 连通性和推理路径 | `04-3_trajectory.ipynb` | ✅ 已解决: 扩展到 4 组本体 (Disease+Drug+LOINC+HPO), 5,980 条边 |
+| **P1-2** | Type 2 共同祖先限制在同一 Visit | 跨时间关联缺失 | `04-3_trajectory.ipynb` | ✅ 已解决: 移除 visit 限制, 全局跨 visit 连接 |
+| **P1-3** | Drug 多 ATC 映射被截断 | Drug 的 Type 2/3 边不完整 | `04-3_trajectory.ipynb` | ✅ 已解决: Rx 节点使用 `onto_node_ids: List[str]`, 434 个多 ATC 节点 |
+| **P1-4** | 共同祖先选择非确定性 | 结果不可复现 | `04-3_trajectory.ipynb` | ✅ 已解决: BFS-based `find_lca()`, 确定性选择最近公共祖先 |
 
 ### P2 — 改进性问题（提升推理效果）
 
-| # | 问题 | 影响范围 | 相关文件 |
-|---|------|---------|---------|
-| **P2-1** | drug_drug 边占 MKG 的 89.5%，可能造成噪声 | 推理效率 | `04-2_knowledge.ipynb` |
-| **P2-2** | 推理 50% 覆盖率需提升 | 最终评估指标 | `05_reasoning.ipynb` |
-| **P2-3** | 代码未工程化（全在 notebook 中） | 可维护性和扩展性 | `src/` 全部为空 |
+| # | 问题 | 影响范围 | 相关文件 | 状态 |
+|---|------|---------|---------|------|
+| **P2-1** | drug_drug 边占 MKG 的 89.5%，可能造成噪声 | 推理效率 | `04-2_knowledge.ipynb` | ✅ 已解决: RELATIONS_CORE_ONLY 策略, drug_drug 降至 16.5% |
+| **P2-2** | 推理 50% 覆盖率需提升 | 最终评估指标 | `05_reasoning.ipynb` | 🔄 待优化 (上游数据已就绪) |
+| **P2-3** | 代码未工程化（全在 notebook 中） | 可维护性和扩展性 | `src/` 全部为空 | 🔄 待实施 |
 
 ---
 
@@ -571,52 +583,51 @@ HP:0002902 Hyponatremia
 
 ---
 
-### 5.3 方案 C：Type 2 边重构 (解决 P1-1 ~ P1-4)
+### 5.3 方案 C：Type 2 边重构 (解决 P1-1 ~ P1-4) — ✅ 已完成
 
-#### 5.3.1 扩展 Type 2 到全节点类型
+#### 5.3.1 扩展 Type 2 到全节点类型 — ✅ 已完成
 
-当前 Type 2 仅处理 Dx 节点，需扩展到 Dx + Rx + Lab：
+已扩展到 Dx + Rx + Lab，实际产出：
 
-| 节点类型 | 本体源 | Type 2 连接逻辑 |
-|---------|--------|----------------|
-| Dx | MONDO | 两个 Dx 共享 MONDO 祖先 → 同类疾病 |
-| Rx | ATC | 两个 Rx 共享 ATC 前缀 → 同类药物 |
-| Lab (LOINC) | LOINC | 两个 Lab 共享 LOINC 类别 → 同类检验 |
-| Lab (HPO) | HPO | 两个异常 Lab 共享 HPO 祖先 → 同类表型 |
+| 节点类型 | 本体源 | Type 2 边数 | 说明 |
+|---------|--------|---------|------|
+| Dx | MONDO | 211 | 两个 Dx 共享 MONDO 祖先 → 同类疾病 |
+| Rx | ATC | 987 | 两个 Rx 共享 ATC 前缀 → 同类药物 |
+| Lab (LOINC) | LOINC | 3,908 | 两个 Lab 共享 LOINC 类别 → 同类检验 |
+| Lab (HPO) | HPO | 874 | 两个异常 Lab 共享 HPO 祖先 → 同类表型 |
+| **合计** | | **5,980** | was 4,949 (Dx only) |
 
-#### 5.3.2 移除同 Visit 限制
+#### 5.3.2 移除同 Visit 限制 — ✅ 已完成
 
-Type 2 应跨所有 Visit 连接。用全局遍历替代当前的 Visit 内限制。
+Type 2 现在跨所有 Visit 连接。用全局遍历替代了原来的 Visit 内限制。
 
-#### 5.3.3 修复 Drug 多 ATC 处理
+#### 5.3.3 修复 Drug 多 ATC 处理 — ✅ 已完成
 
 ```python
-# 当前（错误）:
+# 旧版（已废弃）:
 onto_node_id = drug_mapping.get(ndc, [None])[0]
 
-# 修改为:
+# 新版（已实现）:
 atc_codes = drug_mapping.get(ndc, [])
-onto_node_ids = [code for code in atc_codes if code is not None]
-# 为每个 ATC code 都建立 instance_of 映射和 Type 2 边
+onto_node_ids = [f'drug:{code}' for code in atc_codes if code is not None]
+# EventNode.onto_node_ids 保留全部 ATC codes，434 个节点有多 ATC
 ```
 
-#### 5.3.4 确定性祖先选择
+#### 5.3.4 确定性祖先选择 — ✅ 已完成
 
 ```python
-# 当前（非确定性）:
+# 旧版（非确定性, 已废弃）:
 common = set(ancestors_a) & set(ancestors_b)
 return list(common)[0]
 
-# 修改为: 选择最近公共祖先 (Lowest Common Ancestor)
-def find_lca(ancestors_a, ancestors_b, ontology_graph):
-    common = set(ancestors_a) & set(ancestors_b)
-    if not common:
-        return None
-    # 选择在本体树中深度最大的共同祖先（最近）
-    return max(common, key=lambda n: ontology_graph.nodes[n].get('depth', 0))
+# 新版（已实现）: BFS-based 最近公共祖先 (LCA)
+def find_lca(node_a_onto_ids, node_b_onto_ids, ontology_graph):
+    """从两个节点的本体ID出发，BFS向上遍历, 第一个共同祖先即为LCA。
+    确定性保证: 通过 sorted() 初始化队列，相同输入始终产生相同输出。"""
+    ...
 ```
 
-**实现位置**：重构 `04-3_trajectory.ipynb` 中的 Type 2 构建逻辑
+**实现位置**：`04-3_trajectory.ipynb` Cell 18 (`find_lca()` + `build_type2_edges_optimized()`)
 
 ---
 
@@ -797,12 +808,12 @@ $$
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
-#### 5.4.4 MKG 查询优化
+#### 5.4.4 MKG 查询优化 — ✅ 已完成 (在 04-2 中解决)
 
-`drug_drug` 边占 89.5%，可考虑：
-- 按关系类型分层查询
-- 优先使用 `disease_phenotype_positive/negative` 和 `indication` 关系
-- 将 `drug_drug` 作为辅助信息而非主要推理路径
+~~`drug_drug` 边占 89.5%~~ → 已通过 RELATIONS_CORE_ONLY 策略解决:
+- drug_drug 从 224,358 降至 5,194 (仅保留双端均为患者节点的边)
+- 占比从 89.5% 降至 16.5%
+- 不再需要分层查询，图谱规模已小到可以整体加载
 
 #### 5.4.5 推理路径增强（利用新 Type 2 边）
 
@@ -838,7 +849,7 @@ Step 3: ✅ 下载并解析 hp.obo
     实际: 已下载并在 04-1_ontology.ipynb §4.5 中解析
 ```
 
-### Phase 2：图谱重构 — 部分完成
+### Phase 2：图谱重构 — ✅ 已全部完成
 
 ```
 Step 4: ✅ 重构本体图（新增 HPO 子树）
@@ -849,10 +860,27 @@ Step 4: ✅ 重构本体图（新增 HPO 子树）
            HPO instance_of: 174 条边 (121 LOINC → HPO 映射)
            输出目录: data/intermediate/patient/graph/ontology/
 
-Step 5: 重构 PTG（Type 2 边全类型 + 跨 Visit）
-    修改: 04-3_trajectory.ipynb
-    输出: 更新的 trajectory graph
-    工作量: ~1.5 天
+Step 4.5: ✅ 优化知识图（KG 去噪）
+    修改: 04-2_knowledge.ipynb (Cell 20: RELATIONS 分层策略)
+    核心: RELATIONS_WITH_EXPANSION (7种高价值关系, 邻居扩展) + RELATIONS_CORE_ONLY (drug_drug/drug_effect, 仅双端患者节点)
+    实际: 8,470→5,583 nodes (-34.1%), 250,637→31,473 edges (-87.4%)
+           drug_drug: 224,358→5,194 (-97.7%), drug 节点: 3,840→830 (-78.4%)
+           文件大小: >50MB→7.9MB
+           实现: playground/04_graph/04-2_knowledge.ipynb
+
+Step 5: ✅ 重构 PTG（全部三类边重构 + 数据适配）
+    修改: 04-3_trajectory.ipynb (9 个 Cell 修改)
+    数据适配:
+      - Lab 数据源: loinc_hpo_mapping.csv → lab_abnormal.csv + lab_normal.csv
+      - EventNode 升级: onto_node_ids, onto_hpo_id, hpo_id, direction
+      - Rx 多 ATC: onto_node_id=atc_codes[0] → onto_node_ids=[全部ATC]
+      - Lab 异常判定: FLAG启发式 → direction-based (97.8%)
+    Type 1 优化: 去除 temporal_next_event 事件链, 保留 visit 间时序+contains
+    Type 2 重构: find_lca() + build_type2_edges_optimized()，扩展到 4 组本体
+    Type 3 重构: 反向索引 + 跨 visit 代表节点 + per-visit 去重
+    实际: 9,334 nodes, 24,299 edges (Type1:8,957, Type2:5,980, Type3:9,362)
+           181 连通分量 (was 362), 最大组件 98.1%
+           所有 32 个 Cell 均执行成功, 5 个输出文件已保存
 ```
 
 ### Phase 3：推理优化
@@ -928,15 +956,27 @@ Step 8: 将 notebook 代码迁移到 src/
 
 ### 8.2 图谱结构改进
 
-| 指标 | 当前 | 预期 |
-|------|------|------|
-| Type 2 边覆盖 | 仅 Dx | Dx + Rx + Lab (LOINC + HPO) |
-| Type 2 跨 Visit | ❌ 同 Visit 限制 | ✅ 全局跨 Visit |
-| 本体子树 | ~~3 (MONDO/ATC/LOINC)~~ → ✅ 4 | ✅ 4 (MONDO/ATC/LOINC/HPO), 已完成 |
-| 本体节点总数 | ~~1,064~~ → ✅ 1,381 | 1,381 (含 HPO 299), 已完成 |
-| is_a 边总数 | ~~1,270~~ → ✅ 1,618 | 1,618 (含 HPO 324), 已完成 |
-| CUI mapping 键 | ~~3 (disease/drug/lab)~~ → ✅ 4 | 4 (disease/drug/lab_loinc/lab_hpo), 已完成 |
-| 连通性 | 362 components | 预计显著减少 |
+| 指标 | 优化前 | 优化后 | 状态 |
+|------|--------|--------|------|
+| Type 2 边覆盖 | 仅 Dx (4,949) | Dx(211) + Rx(987) + LOINC(3,908) + HPO(874) = 5,980 | ✅ |
+| Type 2 跨 Visit | ❌ 同 Visit 限制 | ✅ 全局跨 Visit | ✅ |
+| Type 1 事件链 | 18,349 (含 ~9K 无语义事件链) | 8,957 (visit间时序+contains) | ✅ |
+| Type 3 知识关联 | 4,078 (无跨visit) | 9,362 (跨visit+代表节点去重) | ✅ |
+| PTG 总边数 | 27,376 | 24,299 | ✅ |
+| PTG 总节点 | 9,583 | 9,334 | ✅ |
+| 连通分量 | 362 | 181 (-50%) | ✅ |
+| 最大组件覆盖 | 9,209 (96.1%) | 9,139 (98.1%) | ✅ |
+| KG 总节点 | 8,470 | 5,583 (-34.1%) | ✅ |
+| KG 总边数 | 250,637 | 31,473 (-87.4%) | ✅ |
+| KG drug_drug 占比 | 89.5% (224,358) | 16.5% (5,194) | ✅ |
+| KG 文件大小 | >50MB | 7.9MB | ✅ |
+| 本体子树 | ~~3~~ → ✅ 4 | ✅ 4 (MONDO/ATC/LOINC/HPO) | ✅ |
+| 本体节点总数 | ~~1,064~~ → ✅ 1,381 | 1,381 (含 HPO 299) | ✅ |
+| is_a 边总数 | ~~1,270~~ → ✅ 1,618 | 1,618 (含 HPO 324) | ✅ |
+| CUI mapping 键 | ~~3~~ → ✅ 4 | 4 (disease/drug/lab_loinc/lab_hpo) | ✅ |
+| Rx 多 ATC 支持 | ❌ 截断为 [0] | ✅ onto_node_ids 保留全部 (434 多 ATC) | ✅ |
+| Lab 异常判定 | FLAG启发式 ~85% | direction-based 97.8% (H/L/POS) | ✅ |
+| 本体连接率 | ~30% | 99.1% | ✅ |
 
 ### 8.3 推理效果预期
 
@@ -965,10 +1005,10 @@ Step 8: 将 notebook 代码迁移到 src/
 | 本体图 Drug | `playground/04_graph/04-1_ontology.ipynb` | ATC 子树构建 (512 nodes) |
 | 本体图 Lab (LOINC) | `playground/04_graph/04-1_ontology.ipynb` | LOINC 子树构建 (442 nodes) |
 | 本体图 Phenotype (HPO) | `playground/04_graph/04-1_ontology.ipynb` | HPO 子树构建 (299 nodes), §4.5 |
-| 知识图 | `playground/04_graph/04-2_knowledge.ipynb` | PrimeKG 1-hop 子图 |
-| PTG Type1 | `playground/04_graph/04-3_trajectory.ipynb` | 时序邻近边 |
-| PTG Type2 | `playground/04_graph/04-3_trajectory.ipynb` | `find_common_ancestor()` |
-| PTG Type3 | `playground/04_graph/04-3_trajectory.ipynb` | PrimeKG path 查询 |
+| 知识图 | `playground/04_graph/04-2_knowledge.ipynb` | PrimeKG 1-hop 子图, RELATIONS_WITH_EXPANSION + RELATIONS_CORE_ONLY 分层策略 |
+| PTG Type1 | `playground/04_graph/04-3_trajectory.ipynb` | 时序邻近边 (visit间时序 + contains with time_rank) |
+| PTG Type2 | `playground/04_graph/04-3_trajectory.ipynb` | `find_lca()` + `build_type2_edges_optimized()` (4组本体, BFS LCA) |
+| PTG Type3 | `playground/04_graph/04-3_trajectory.ipynb` | 反向索引 + 跨visit代表节点 + per-visit去重 |
 | 推理 Agent | `playground/05_reasoning/05_reasoning.ipynb` | `MedTSAgent`, `PTGNavigator`, `MKGNavigator` |
 | loinc2hpo 映射 | `data/mapping/loinc2hpo-annotations.tsv` | 方向→HPO 官方映射 |
 | MIMIC-IV ref range | `/data2/wzh/ms/mimic-iv_v3.1/hosp/labevents.csv.gz` | 参考范围来源 (全量, 已提取) |
