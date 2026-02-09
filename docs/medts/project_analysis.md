@@ -28,7 +28,7 @@ playground/                        # 所有实现都在 notebook 中
 │   ├── 03-3_lab.ipynb             # Lab: ITEMID → LOINC → HPO (旧版, CUI方法)
 │   └── 03-3_lab_v2.ipynb          # Lab: ITEMID → LOINC → HPO (新版, loinc2hpo官方映射 + MIMIC-IV参考范围 + 时代感知修正)
 ├── 04_graph/                      # 图谱构建
-│   ├── 04-1_ontology.ipynb        # 本体图 (MONDO/ATC/LOINC)
+│   ├── 04-1_ontology.ipynb        # 本体图 (MONDO/ATC/LOINC/HPO 四本体)
 │   ├── 04-2_knowledge.ipynb       # 知识图 (PrimeKG 子图)
 │   └── 04-3_trajectory.ipynb      # 患者轨迹图 (PTG)
 └── 05_reasoning/                  # 推理模块
@@ -71,7 +71,7 @@ Patient 109 结构化数据 (patient_109.parquet + patient_109_meta.json)
 ├──────────────┬──────────────┬────────────┤
 │ 04-1 本体图   │ 04-2 知识图   │ 04-3 PTG  │
 │ MONDO/ATC/   │ PrimeKG 子图  │ 事件轨迹图 │
-│ LOINC 层级   │              │ 三类边     │
+│ LOINC/HPO    │              │ 三类边     │
 └──────┬───────┴──────┬───────┴─────┬──────┘
        ↓               ↓             ↓
 ┌──────────────────────────────────────────┐
@@ -89,7 +89,7 @@ Patient 109 结构化数据 (patient_109.parquet + patient_109_meta.json)
 | **Drug 映射** | NDC codes | `patient_109_drug_mapping.csv` | 108 unique drugs → ATC mapped |
 | **Lab 映射 (v1)** | ITEMID | `patient_109_loinc_hpo_mapping.csv` | 190 unique items → 135 mapped to LOINC → 943 HPO rows (旧版, 已废弃) |
 | **Lab 映射 (v2)** | ITEMID | `lab_abnormal.csv` + `lab_normal.csv` | 7340/7892 保留 (93.0%): 异常3575条(90HPO) + 正常3765条(含possible_hpo_abnormal, 98%覆盖) |
-| **本体图** | MONDO/ATC/LOINC | ontology graph | 1,064 nodes (Disease:128, Drug:512, Lab:424), 1,270 is_a edges |
+| **本体图** | MONDO/ATC/LOINC/HPO | ontology graph | 1,381 nodes (Disease:128, Drug:512, Lab:442, Phenotype:299), 1,618 is_a edges |
 | **知识图** | PrimeKG | knowledge graph | 8,470 nodes (disease:2884, drug:3840, phenotype:1746), 250,637 edges |
 | **PTG** | 全部映射数据 | trajectory graph | 9,583 nodes (Visit:34, Dx:280, Rx:1680, Lab:7589), 27,376 edges |
 | **推理** | PTG + MKG | reasoning state + report | 30 hypotheses, 7/30 命中, 6/12 诊断覆盖 (50%) |
@@ -220,42 +220,65 @@ onto_node_id = drug_mapping.get(ndc, [None])[0]
 
 ---
 
-### 3.4 本体图构建 (`04-1_ontology.ipynb`)
+### 3.4 本体图构建 (`04-1_ontology.ipynb`) — ✅ 已完成 (含 HPO)
 
-**实现方式**：分别构建 Disease (MONDO)、Drug (ATC)、Lab (LOINC) 三棵本体树
+**实现方式**：分别构建 Disease (MONDO)、Drug (ATC)、Lab (LOINC)、Phenotype (HPO) 四棵本体子树
 
-**当前状态**：✅ 结构完整，但缺少 HPO 本体子树
+**当前状态**：✅ 完成，LOINC + HPO 双本体架构
 
-**产出**：
-- `patient_109_ontology_nodes.json` — 1,064 nodes
-- `patient_109_ontology_is_a_edges.json` — 1,270 is_a edges
-- `patient_109_instance_of_mapping.json` — 事件→本体映射
+**产出** (`data/intermediate/patient/ontology/` + `data/intermediate/patient/graph/ontology/`)：
+- `patient_109_ontology_nodes.json` — 1,381 nodes
+- `patient_109_ontology_is_a_edges.json` — 1,618 is_a edges
+- `patient_109_instance_of_mapping.json` — 事件→本体映射 (4 种键: disease, drug, lab_loinc, lab_hpo)
+- `patient_109_phenotype_ontology_nodes.json` — HPO 子树 299 nodes
+- `patient_109_phenotype_is_a_edges.csv` — HPO is_a 边 324 条
+- 缓存: `hpo_ontology.pkl` (19,408 非废弃 HPO 节点)
 
 **统计**：
-| 类型 | 节点数 | is_a 边数 | instance_of 映射 |
-|------|--------|----------|-----------------|
-| Disease | 128 | 164 | 35 (disease→str) |
-| Drug | 512 | 499 | 108 (drug→List[str]) |
-| Lab | 424 | 607 | 135 (lab→str) |
-| **合计** | **1,064** | **1,270** | **278** |
+| 类型 | 节点数 | 患者节点 | 层级节点 | is_a 边数 | instance_of 映射 |
+|------|--------|----------|----------|----------|-----------------|
+| Disease (MONDO) | 128 | 35 | 93 | 164 | 35 (disease→str) |
+| Drug (ATC) | 512 | 210 | 302 | 499 | 108 (drug→List[str]) |
+| Lab (LOINC) | 442 | 137 | 305 | 631 | 137 (lab_loinc→str) |
+| Phenotype (HPO) | 299 | 144 | 155 | 324 | 144 (lab_hpo→str) |
+| **合计** | **1,381** | **526** | **855** | **1,618** | **424** |
 
-**已发现问题**：
+**HPO 子树构建细节**：
+- 数据源: `data/mapping/hp.obo` (19,934 Terms, 19,408 非废弃)
+- 种子节点: 145 个唯一 HPO IDs (90 来自 abnormal + 55 仅来自 normal 的 possible_hpo_abnormal)
+- 有效种子: 144 个 (HP:0020063 在 HPO 本体中未找到，可能已废弃)
+- 子树提取: 144 patient + 155 ancestor = 299 nodes (向上追溯至根 HP:0000001 "All")
+- 深度分布: 患者节点 min=4, max=10, avg=6.6
+- 多父节点: 26 个 HPO 节点有多个父节点
+- node_type: `"Phenotype"`, prefix: `hpo:`
 
-#### 问题 1：缺少 HPO 本体子树
+**CUI mapping 键名设计** (解决原 `lab` 键歧义)：
+| 键名 | 映射方向 | 数量 | 说明 |
+|------|---------|------|------|
+| `disease` | MONDO_ID → disease:MONDO_ID | 35 | 不变 |
+| `drug` | DrugBank_ID → [drug:ATC_CODE, ...] | 108 | 不变 |
+| `lab_loinc` | LOINC_CODE → lab:LOINC_CODE | 137 | 原 `lab`，已重命名 |
+| `lab_hpo` | HPO_ID → hpo:HPO_ID | 144 | 新增 |
 
-当前 Lab 节点的本体层级使用 LOINC 分类（检验项目分类），而非 HPO（临床表型分类）。
-- LOINC 层级回答的是"这是什么检验"（如 Chemistry → Blood Chemistry → Glucose）
-- HPO 层级回答的是"这代表什么临床异常"（如 Abnormality of metabolism → Hyperglycemia）
-- 对临床推理而言，HPO 语义更直接
+**instance_of 边统计** (Lab 事件同时连接 LOINC 和 HPO 本体)：
+- LOINC→HPO 映射: 121 个 LOINC 有 HPO 关联，展开后 174 条 instance_of 边
+- 一个 Lab 事件通过 entity_code (LOINC) 连接 LOINC 本体，同时通过异常/正常数据关联的 HPO ID 连接 HPO 本体
 
-`04-1_ontology.ipynb` 中明确注释（约第 2211 行）：
-> "Lab: HPO ID（但我们这里使用 LOINC 作为本体）"
+**已解决的问题**：
 
-#### 问题 2：instance_of 映射不一致
+#### ~~问题 1：缺少 HPO 本体子树~~ — ✅ 已解决
 
-- Disease: `disease_name → mondo_id` (str)
-- Drug: `ndc_code → [atc_code_1, atc_code_2, ...]` (List[str])
-- Lab: `loinc_code → loinc_code` (str)
+已新增 HPO 为独立第四棵本体子树，与 LOINC 并存：
+- LOINC 层级回答"这是什么检验"（如 Chemistry → Blood Chemistry → Glucose）
+- HPO 层级回答"这代表什么临床异常"（如 Abnormality of metabolism → Hyperglycemia）
+- 两者服务不同推理目的，详见方案 B (§5.2)
+
+#### 问题 2：instance_of 映射格式不一致 (保留)
+
+- Disease: `mondo_id → str`
+- Drug: `drugbank_id → List[str]`
+- Lab/LOINC: `loinc_code → str`
+- Lab/HPO: `hpo_id → str`
 
 Drug 的多 ATC 映射在本体图中有保留，但在 PTG 构建时被截断为 `[0]`。
 
@@ -378,7 +401,7 @@ if common:
 |---|------|---------|--------|------|
 | **P0-1** | Lab → HPO 映射质量差（`extended:` 方法错误映射） | Lab 映射 → 知识图连接 → 推理准确性 | `03-3_lab_v2.ipynb` | ✅ 已解决: 使用 HPO 官方 loinc2hpo 映射表 |
 | **P0-2** | 缺少异常方向判定（无 Reference Range） | Lab 异常锚点 → 假设生成准确性 | `03-3_lab_v2.ipynb` | ✅ 已解决: MIMIC-IV 参考范围 + 时代感知修正 (97.8% FLAG acc) + 四途径方向判定 (96.7% 覆盖) + border_20pct(18条) |
-| **P0-3** | 本体图缺少 HPO 子树 | Lab 的 Type 2 边无法基于表型关联 | `04-1_ontology.ipynb` | ❌ 待实现 |
+| **P0-3** | 本体图缺少 HPO 子树 | Lab 的 Type 2 边无法基于表型关联 | `04-1_ontology.ipynb` | ✅ 已解决: HPO 第四子树 (299 nodes, 144 patient + 155 hierarchy), CUI mapping `lab`→`lab_loinc`+`lab_hpo` |
 
 ### P1 — 结构性问题（显著影响质量）
 
@@ -456,7 +479,7 @@ filtered_ref DataFrame (1,095,245 records, 292 itemids, 124 subjects)
 
 ### 5.2 方案 B：双本体架构 (解决 P0-3, P1-1, P1-2)
 
-#### 5.2.1 LOINC + HPO 双本体设计
+#### 5.2.1 LOINC + HPO 双本体设计 — ✅ 已完成
 
 **核心思想**：两套本体系统服务不同目的
 
@@ -514,22 +537,37 @@ ROW_ID,SUBJECT_ID,...,LOINC_CODE,direction,direction_method,possible_hpo_abnorma
               └──→ 增强 Disease C 的置信度 (该疾病不应出现此表型, 确实没有)
 ```
 
-#### 5.2.2 HPO 本体数据获取
+#### 5.2.2 HPO 本体数据获取 — ✅ 已完成
 
-需要下载 `hp.obo`（与 MONDO 的 `mondo.obo` 对称）：
+`hp.obo` 已下载并解析（与 MONDO 的 `mondo.obo` 对称）：
 
 ```bash
-# 下载 HPO ontology
+# 已完成
 wget -O data/mapping/hp.obo http://purl.obolibrary.org/obo/hp.obo
 ```
 
-**构建流程**：
-1. 解析 `hp.obo`，提取 HPO 术语和 is_a 关系
-2. 以 Patient 109 的实际 HPO 术语为种子
-3. 向上追溯至根节点，构建剪枝后的 HPO 子树
-4. 与现有 LOINC 子树并存
+**已实现的构建流程** (在 `04-1_ontology.ipynb` §4.5 HPO 本体)：
+1. ✅ 解析 `hp.obo`：`parse_hpo_obo()` 函数，提取 19,408 非废弃 HP: 节点，缓存为 `hpo_ontology_v1.pkl`
+2. ✅ 种子提取：145 个 HPO IDs (90 abnormal + 55 normal-possible)，144 个有效
+3. ✅ 子树构建：向上追溯至根 HP:0000001 "All"，299 nodes (144 patient + 155 ancestor)
+4. ✅ 分析展示：深度分布、根节点、样例路径、多父节点分析、LOINC 交叉覆盖对比
+5. ✅ 树形可视化：`print_tree(hpo_subtree, max_nodes=50)`
+6. ✅ 与 LOINC 子树并存，合并后总计 1,381 nodes, 1,618 is_a edges
+7. ✅ CUI mapping 键名: `lab` → `lab_loinc` (137) + `lab_hpo` (144)
+8. ✅ instance_of: LOINC→HPO 映射 (121 LOINC 有 HPO 关联) → 174 条 HPO instance_of 边
 
-**实现位置**：修改 `04-1_ontology.ipynb`，新增 HPO 子树构建section
+**HPO 子树样例路径**：
+```
+HP:0002902 Hyponatremia
+  → Abnormal blood sodium concentration
+    → Abnormal blood monovalent inorganic cation concentration
+      → Abnormal blood cation concentration
+        → Abnormal blood ion concentration
+          → Abnormal circulating metabolite concentration
+            → Abnormality of metabolism/homeostasis
+              → Phenotypic abnormality
+                → All (HP:0000001)
+```
 
 ---
 
@@ -794,19 +832,22 @@ Step 2: ✅ 重构 Lab 映射 + 参考范围时代感知修正 + 方向判定 + 
     实际: 93.0% 保留率 (7340/7892), 97.8% FLAG准确率, 96.7% 方向覆盖率
     实现: playground/03_mapping/03-3_lab_v2.ipynb
 
-Step 3: 下载并解析 hp.obo
-    输入: HPO ontology file
-    输出: data/mapping/hp.obo
-    状态: ❌ 待实现
+Step 3: ✅ 下载并解析 hp.obo
+    输入: HPO ontology file (http://purl.obolibrary.org/obo/hp.obo)
+    输出: data/mapping/hp.obo (19,934 Terms, 19,408 非废弃)
+    实际: 已下载并在 04-1_ontology.ipynb §4.5 中解析
 ```
 
-### Phase 2：图谱重构
+### Phase 2：图谱重构 — 部分完成
 
 ```
-Step 4: 重构本体图（新增 HPO 子树）
-    修改: 04-1_ontology.ipynb
+Step 4: ✅ 重构本体图（新增 HPO 子树）
+    修改: 04-1_ontology.ipynb (新增 §4.5 HPO 本体, 更新 §5-§10)
     输出: 更新的 ontology graph (LOINC + HPO dual)
-    工作量: ~1 天
+    实际: 1,381 nodes (含 HPO 299), 1,618 is_a edges (含 HPO 324)
+           CUI mapping 键: disease, drug, lab_loinc, lab_hpo
+           HPO instance_of: 174 条边 (121 LOINC → HPO 映射)
+           输出目录: data/intermediate/patient/graph/ontology/
 
 Step 5: 重构 PTG（Type 2 边全类型 + 跨 Visit）
     修改: 04-3_trajectory.ipynb
@@ -858,7 +899,7 @@ Step 8: 将 notebook 代码迁移到 src/
 | loinc2hpo 映射 | `data/mapping/loinc2hpo-annotations.tsv` | LOINC + 方向 → HPO |
 | MIMIC-IV labevents | `/data2/wzh/ms/mimic-iv_v3.1/hosp/labevents.csv.gz` | 参考范围来源 (全量 158M行) |
 | PrimeKG | `/data2/wzh/ms/primekg/kg.csv` | 知识图谱 |
-| HPO ontology | **待下载** `hp.obo` | HPO 本体 |
+| HPO ontology | `data/mapping/hp.obo` | HPO 本体 (19,934 Terms, 已下载并解析) |
 | LOINC→ITEMID 映射 | `/home/wzh/local/msra/meds_etl/src/meds_etl/mimic/concept_map/d_labitems_to_loinc.csv` | 外部参考 |
 
 ### 7.2 外部项目分析结论
@@ -891,7 +932,10 @@ Step 8: 将 notebook 代码迁移到 src/
 |------|------|------|
 | Type 2 边覆盖 | 仅 Dx | Dx + Rx + Lab (LOINC + HPO) |
 | Type 2 跨 Visit | ❌ 同 Visit 限制 | ✅ 全局跨 Visit |
-| 本体子树 | 3 (MONDO/ATC/LOINC) | 4 (+ HPO) |
+| 本体子树 | ~~3 (MONDO/ATC/LOINC)~~ → ✅ 4 | ✅ 4 (MONDO/ATC/LOINC/HPO), 已完成 |
+| 本体节点总数 | ~~1,064~~ → ✅ 1,381 | 1,381 (含 HPO 299), 已完成 |
+| is_a 边总数 | ~~1,270~~ → ✅ 1,618 | 1,618 (含 HPO 324), 已完成 |
+| CUI mapping 键 | ~~3 (disease/drug/lab)~~ → ✅ 4 | 4 (disease/drug/lab_loinc/lab_hpo), 已完成 |
 | 连通性 | 362 components | 预计显著减少 |
 
 ### 8.3 推理效果预期
@@ -917,9 +961,10 @@ Step 8: 将 notebook 代码迁移到 src/
 | Lab 映射 (新版) | `playground/03_mapping/03-3_lab_v2.ipynb` | ITEMID → LOINC → HPO (官方映射) + 参考范围 + 方向判定 → abnormal.csv(3575条,HPO) + normal.csv(3765条,possible_hpo_abnormal) |
 | Lab 异常记录 | `data/intermediate/patient/lab/patient_109_lab_abnormal.csv` | 方向=H/L/POS 且 hpo_id 已映射, 推理直接使用 |
 | Lab 正常记录 | `data/intermediate/patient/lab/patient_109_lab_normal.csv` | 方向=N/NEG, 含 possible_hpo_abnormal 列 (排除证据) |
-| 本体图 Disease | `playground/04_graph/04-1_ontology.ipynb` | MONDO 子树构建 |
-| 本体图 Drug | `playground/04_graph/04-1_ontology.ipynb` | ATC 子树构建 |
-| 本体图 Lab | `playground/04_graph/04-1_ontology.ipynb` | LOINC 子树构建 |
+| 本体图 Disease | `playground/04_graph/04-1_ontology.ipynb` | MONDO 子树构建 (128 nodes) |
+| 本体图 Drug | `playground/04_graph/04-1_ontology.ipynb` | ATC 子树构建 (512 nodes) |
+| 本体图 Lab (LOINC) | `playground/04_graph/04-1_ontology.ipynb` | LOINC 子树构建 (442 nodes) |
+| 本体图 Phenotype (HPO) | `playground/04_graph/04-1_ontology.ipynb` | HPO 子树构建 (299 nodes), §4.5 |
 | 知识图 | `playground/04_graph/04-2_knowledge.ipynb` | PrimeKG 1-hop 子图 |
 | PTG Type1 | `playground/04_graph/04-3_trajectory.ipynb` | 时序邻近边 |
 | PTG Type2 | `playground/04_graph/04-3_trajectory.ipynb` | `find_common_ancestor()` |
