@@ -371,7 +371,7 @@ def step2_generate_hypotheses(self, anchors: List[Anchor]) -> List[Hypothesis]:
     anchor_text = self._format_anchors_for_llm(anchors)
     patient_context = self._format_patient_context(self.state.visit_id)
     
-    prompt = f"""基于以下患者信息，请生成2-3个可能的诊断假设。
+    prompt = f"""基于以下患者信息和结构化证据，请对候选诊断假设进行筛选和排序。
     {patient_context}
     {anchor_text}
     {kg_context}

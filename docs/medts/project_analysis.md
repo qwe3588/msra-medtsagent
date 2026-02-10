@@ -14,7 +14,7 @@
 |------|---------|-------------|-------------|
 | **Module 1: 主动感知** | 高频时序信号 (ECG/ABP/SpO2) 的异常检测与特征提取 | ❌ 一期跳过 | ❌ 未实现 |
 | **Module 2: PTG 构建** | 层级化患者轨迹图谱 (含三类边) | ✅ 一期核心 | ✅ 已完成，结构性问题已全部修复 |
-| **Module 3: 迭代推理** | 假设-验证-调整闭环推理 | ✅ 一期核心 | ✅ 原型完成，50% 诊断覆盖率 |
+| **Module 3: 迭代推理** | 假设-验证-调整闭环推理 | ✅ 一期核心 | ✅ V2 融合架构完成，83.3% 诊断覆盖率 |
 
 ### 1.2 实际项目结构
 
@@ -92,7 +92,7 @@ Patient 109 结构化数据 (patient_109.parquet + patient_109_meta.json)
 | **本体图** | MONDO/ATC/LOINC/HPO | ontology graph | 1,381 nodes (Disease:128, Drug:512, Lab:442, Phenotype:299), 1,618 is_a edges |
 | **知识图** | PrimeKG | knowledge graph | 5,583 nodes (disease:2,884, drug:830, phenotype:1,746, gene:123), 31,473 edges (优化后: drug_drug/drug_effect 仅保留双端患者节点) |
 | **PTG** | 全部映射数据 | trajectory graph | 9,334 nodes (Visit:34, Dx:280, Rx:1,680, Lab:7,340), 24,299 edges (Type1:8,957, Type2:5,980, Type3:9,362), 181 连通分量 |
-| **推理** | PTG + MKG | reasoning state + report | 30 hypotheses, 7/30 命中, 6/12 诊断覆盖 (50%) |
+| **推理** | PTG + MKG | reasoning state + report | V2: 30 hypotheses, 10/12 命中 (83.3%), 8/9 KG关系利用 |
 
 ---
 
@@ -286,8 +286,8 @@ Patient 109 结构化数据 (patient_109.parquet + patient_109_meta.json)
 
 **产出**：
 - 5,583 nodes (disease:2,884, drug:830, phenotype:1,746, gene:123)
-- 31,473 edges (was 250,637, 降幅 87.4%)
-- 9 种关系类型，分为两组策略
+- 31,471 edges (was 250,637, 降幅 87.4%)
+- 9 种关系类型，分为两组策略 + `reclassify_relation()` 上游重分类
 
 **关系分层策略** (优化核心)：
 
@@ -303,22 +303,24 @@ Patient 109 结构化数据 (patient_109.parquet + patient_109_meta.json)
 | 总边数 | 250,637 | 31,473 | -87.4% |
 | drug 节点 | 3,840 | 830 | -78.4% |
 | drug_drug 边 | 224,358 | 5,194 | -97.7% |
-| drug_effect 边 | 366 | 198 | -45.9% |
+| drug_effect 边 | 366 | 366 | — (reclassify 不影响) |
 | 文件大小 | >50MB | 7.9MB | -84% |
 
-**优化后关系分布**：
+**优化后关系分布** (含 `reclassify_relation()` 重分类)：
 | 关系 | 边数 | 占比 | 说明 |
 |------|------|------|------|
 | contraindication | 9,621 | 30.6% | 禁忌 (邻居扩展) |
-| disease_phenotype_positive | 7,349 | 23.3% | 疾病→阳性表型 |
 | drug_drug | 5,194 | 16.5% | 药物相互作用 (仅双端患者节点) |
+| disease_phenotype_positive | 4,858 | 15.4% | 疾病→阳性表型 (was 7,349, 同型重分类至 dd/pp) |
+| phenotype_phenotype | 3,681 | 11.7% | 表型间关系 (was 1,874, +同型 dpp 重分类) |
 | indication | 3,044 | 9.7% | 适应症 |
-| phenotype_phenotype | 1,874 | 6.0% | 表型间关系 |
-| disease_disease | 1,403 | 4.5% | 疾病间关系 |
+| disease_disease | 2,105 | 6.7% | 疾病间关系 (was 1,403, +同型 dpp 重分类) |
 | off-label use | 965 | 3.1% | 超说明书用药 |
-| drug_effect | 198 | 0.6% | 药物效应 (仅双端患者节点) |
-| disease_phenotype_negative | 196 | 0.6% | 疾病→阴性表型 |
-| **合计** | **31,473** (was 250,637) | | |
+| drug_effect | 366 | 1.2% | 药物效应 |
+| disease_phenotype_negative | 176 | 0.6% | 疾病→阴性表型 (was 196, 同型重分类) |
+| **合计** | **31,471** (was 250,637) | | |
+
+> **`reclassify_relation()` 说明**：04-2 上游新增的关系重分类函数，将原始 PrimeKG 中 source_type==target_type 的 dpp/dpn 边重分类为 `disease_disease`/`phenotype_phenotype`，使关系语义更精确。
 
 **已解决问题**：
 - ✅ ~~`drug_drug` 边占总边数的 89.5%~~ → 优化后仅占 16.5%，去除无关药物邻居噪声
@@ -378,30 +380,32 @@ if common:
 
 ### 3.7 推理模块 (`05_reasoning.ipynb`)
 
-**实现方式**：ReAct 架构，GPT-4o 驱动
+**实现方式**：V2 融合架构 — Phase A (图查询) + Phase B (LLM) + Phase C (报告)
 
-**当前状态**：✅ 原型完成，效果有待提升
+**当前状态**：✅ V2 重构完成，83.3% 诊断覆盖率
 
-**核心类**：
-| 类 | 功能 |
-|----|------|
-| `Anchor` / `PhenotypeAnchor` | 异常事件锚点 |
-| `Hypothesis` / `DiseaseHypothesis` | 疾病假设 |
-| `Evidence` | 证据项 |
-| `ReasoningState` | 推理状态管理 |
-| `PTGNavigator` / `PTGQueryTool` | PTG 查询工具 |
-| `MKGNavigator` / `KGQueryTool` | MKG 查询工具 |
-| `HypothesisGenerator` | 假设生成器 |
-| `MedTSAgent` | 主 Agent 控制器 |
+**核心类 (V2)**：
+| 类 | 功能 | 状态 |
+|----|------|------|
+| `PhenotypeAnchor` | 方向感知表型锚点 (H/L/POS, hpo_id) | ✅ V2 |
+| `DiseaseHypothesis` | 多信号疾病假设 (含排除证据) | ✅ V2 |
+| `PTGNavigatorV2` | PTG 导航 + lab_normal排除数据 | ✅ V2 |
+| `MKGNavigatorV2` | 全9种KG关系索引 | ✅ V2 |
+| `HypothesisGeneratorV2` | 6层信号融合 + LLM精细推理 | ✅ V2 |
+| `MedTSAgentV2` | Phase A→B→C 融合Agent | ✅ V2 |
 
 **推理结果** (Patient 109, Visit 126055: ABDOMINAL PAIN)：
 - 目标诊断：12 个 ICD-9 codes
 - 生成假设：30 个
-- 命中率：7/30 (23.3%)
-- 覆盖率：6/12 (50%)
-- 未覆盖诊断：6 个
+- 覆盖率 Top-30：**10/12 (83.3%)** ← V1: 6/12 (50%)
+- 覆盖率 Top-20：6/12 (50%)
+- 未覆盖诊断：2 个 (Esophageal reflux, Constipation NOS)
+- Phase A 耗时：17ms，Phase B+C (LLM)：~27s
+- 排除证据：58 个 ABSENT HPO，3,492 条 normal Lab 记录
+- KG 关系利用：8/9 (89%)
+- 信号来源：phenotype + exclusion + drug_indication + drug_effect + history + cooccurrence
 
-**评估**：50% 的覆盖率说明框架方向正确，但需提升。核心瓶颈在于上游数据质量（Lab 映射不准）和 PTG 结构不完整（Type 2 边缺失）。
+**评估**：覆盖率从 50% 提升至 83.3%，验证了多信号融合 + 排除证据的有效性。未覆盖的 2 个诊断 (reflux, constipation) 为消化系统症状，需要更丰富的表型映射覆盖。
 
 ---
 
@@ -429,7 +433,7 @@ if common:
 | # | 问题 | 影响范围 | 相关文件 | 状态 |
 |---|------|---------|---------|------|
 | **P2-1** | drug_drug 边占 MKG 的 89.5%，可能造成噪声 | 推理效率 | `04-2_knowledge.ipynb` | ✅ 已解决: RELATIONS_CORE_ONLY 策略, drug_drug 降至 16.5% |
-| **P2-2** | 推理 50% 覆盖率需提升 | 最终评估指标 | `05_reasoning.ipynb` | 🔄 待优化 (上游数据已就绪) |
+| **P2-2** | 推理覆盖率需提升 | 最终评估指标 | `05_reasoning.ipynb` | ✅ 已解决: V2 融合架构 83.3% 覆盖率 (Top-30, 10/12 诊断) |
 | **P2-3** | 代码未工程化（全在 notebook 中） | 可维护性和扩展性 | `src/` 全部为空 | 🔄 待实施 |
 
 ---
@@ -631,9 +635,12 @@ def find_lca(node_a_onto_ids, node_b_onto_ids, ontology_graph):
 
 ---
 
-### 5.4 方案 D：推理模块优化 (解决 P2-2)
+### 5.4 方案 D：推理模块优化 (解决 P2-2) — ✅ 已完成
 
-#### 5.4.1 利用 abnormal.csv — 异常锚点数据驱动
+> **实现**：V2 融合架构 (`PTGNavigatorV2` + `MKGNavigatorV2` + `HypothesisGeneratorV2` + `MedTSAgentV2`)
+> **结果**：Top-30 覆盖率 83.3% (10/12)，超过 70% 目标
+
+#### 5.4.1 利用 abnormal.csv — 异常锚点数据驱动 — ✅ 已实现
 
 **当前问题**：锚点提取依赖 PTG 中 `is_abnormal` 标记 + `kg_node_id` 映射到 PrimeKG phenotype 节点。旧版 HPO 映射不够精确。
 
@@ -667,9 +674,9 @@ def get_phenotype_anchors(visit_id):
 - 数量信息：同一 HPO 在 visit 内出现的次数反映异常持续性，可用于置信度加权
 - 数值携带：保留原始检验值，支持定量推理（如 "Creatinine = 5.2 严重偏高"）
 
-#### 5.4.2 利用 normal.csv + possible_hpo_abnormal — 排除证据
+#### 5.4.2 利用 normal.csv + possible_hpo_abnormal — 排除证据 — ✅ 已实现
 
-**当前问题**：正常值在推理中完全被忽视。`MKGNavigator` 虽收集了 `disease_phenotype_negative` 边（196 条），但从未使用。
+**当前问题**：正常值在推理中完全被忽视。~~`MKGNavigator` 虽收集了 `disease_phenotype_negative` 边（176 条），但从未使用。~~ V2 已解决。
 
 **改进**：引入新工具 `query_exclusion_evidence`，从 `patient_109_lab_normal.csv` 提取排除证据：
 
@@ -749,7 +756,7 @@ $$
   → 强排除: 核心表型均正常, 置信度大幅下调
 ```
 
-#### 5.4.3 双本体在推理中的协同架构
+#### 5.4.3 双本体在推理中的协同架构 — ✅ 已实现
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
@@ -793,15 +800,12 @@ $$
 │                                                                          │
 │                         ▼                                                │
 │    ┌──────────────────────────────────────────────────────┐             │
-│    │         Agent 推理引擎 (MedTSAgent)                   │             │
+│    │         Agent 推理引擎 (MedTSAgentV2)                  │             │
 │    │                                                      │             │
 │    │  工具集:                                             │             │
-│    │   query_ptg_abnormal_events  → 异常锚点 (HPO)       │             │
-│    │   query_exclusion_evidence   → 排除证据 (正常+HPO)  │  ← NEW      │
-│    │   query_ptg_visit_events     → 全部事件 (LOINC)     │             │
-│    │   query_mkg_phenotype_diseases → 表型→疾病          │             │
-│    │   expand_phenotypes          → HPO 语义扩展          │             │
-│    │   verify_hypothesis          → 含排除证据的验证     │  ← ENHANCED │
+│    │   PTGNavigatorV2          → PTG 导航 + 排除数据       │             │
+│    │   MKGNavigatorV2          → 全9种KG关系索引         │             │
+│    │   HypothesisGeneratorV2   → 6层信号融合 + LLM推理   │             │
 │    │                                                      │             │
 │    │  输出: 假设置信度 = f(阳性证据, 排除证据, 特异性)   │             │
 │    └──────────────────────────────────────────────────────┘             │
@@ -863,7 +867,8 @@ Step 4: ✅ 重构本体图（新增 HPO 子树）
 Step 4.5: ✅ 优化知识图（KG 去噪）
     修改: 04-2_knowledge.ipynb (Cell 20: RELATIONS 分层策略)
     核心: RELATIONS_WITH_EXPANSION (7种高价值关系, 邻居扩展) + RELATIONS_CORE_ONLY (drug_drug/drug_effect, 仅双端患者节点)
-    实际: 8,470→5,583 nodes (-34.1%), 250,637→31,473 edges (-87.4%)
+    实际: 8,470→5,583 nodes (-34.1%), 250,637→31,471 edges (-87.4%)
+           含 reclassify_relation() 重分类: dpp 7,349→4,858, dd 1,403→2,105, pp 1,874→3,681
            drug_drug: 224,358→5,194 (-97.7%), drug 节点: 3,840→830 (-78.4%)
            文件大小: >50MB→7.9MB
            实现: playground/04_graph/04-2_knowledge.ipynb
@@ -883,25 +888,24 @@ Step 5: ✅ 重构 PTG（全部三类边重构 + 数据适配）
            所有 32 个 Cell 均执行成功, 5 个输出文件已保存
 ```
 
-### Phase 3：推理优化
+### Phase 3：推理优化 — ✅ 已完成
 
 ```
-Step 6: 更新 Agent 工具以适配 abnormal/normal 双数据 + 双本体
-    修改: 05_reasoning.ipynb (PTGNavigator, HypothesisGenerator, MKGNavigator)
-    新增工具:
-      - query_ptg_abnormal_events: 从 lab_abnormal.csv 加载, 方向感知 HPO 锚点
-      - query_exclusion_evidence: 从 lab_normal.csv 解析 possible_hpo_abnormal,
-        与 PrimeKG disease_phenotype_positive/negative 交叉, 输出排除证据
-      - verify_hypothesis: 增强为同时考虑阳性证据 + 排除证据的置信度融合
-    数据接口变更:
-      - 异常记录: hpo_id 直接可用, 无需再经过 loinc_to_hpo 查找
-      - 正常记录: possible_hpo_abnormal 列解析为 "被排除的 HPO" 集合
-    工作量: ~1.5 天
+Step 6: ✅ V2 融合架构重构
+    修改: 05_reasoning.ipynb (已清理为 V2-only, 26 cells)
+    核心组件:
+      - PTGNavigatorV2: PTG 导航 + lab_normal 排除数据加载
+      - MKGNavigatorV2: 全9种KG关系索引 (ph→disease, d→ph, drug→indication, d↔d, ph↔ph 等)
+      - HypothesisGeneratorV2: 6层信号融合 (phenotype + exclusion + drug + history + cooccurrence + expansion)
+      - MedTSAgentV2: Phase A (图查询) → Phase B (LLM推理) → Phase C (报告)
+    V1 清理: 删除 PTGQueryTool, KGQueryTool, MedTSAgent, V1 数据结构等 25 个单元格
 
-Step 7: 重新评估推理效果
-    目标: 覆盖率从 50% 提升至 70%+
-    关键指标: 排除证据是否有效降低误报假设, 阳性表型覆盖率是否提升诊断召回
-    工作量: ~0.5 天
+Step 7: ✅ 评估完成
+    结果: 覆盖率 Top-30 = 10/12 (83.3%), Top-20 = 6/12 (50%)
+    对比: V1 覆盖率 50% → V2 83.3% (+33.3pp)
+    未覆盖: 2 个诊断 (Esophageal reflux, Constipation NOS) — 消化系统症状缺少表型映射
+    排除证据: 58 个 ABSENT HPO, 3,492 条 normal Lab 记录
+    KG 关系利用: 8/9 (89%)
 ```
 
 ### Phase 4：工程化 (可延后)
@@ -967,7 +971,7 @@ Step 8: 将 notebook 代码迁移到 src/
 | 连通分量 | 362 | 181 (-50%) | ✅ |
 | 最大组件覆盖 | 9,209 (96.1%) | 9,139 (98.1%) | ✅ |
 | KG 总节点 | 8,470 | 5,583 (-34.1%) | ✅ |
-| KG 总边数 | 250,637 | 31,473 (-87.4%) | ✅ |
+| KG 总边数 | 250,637 | 31,471 (-87.4%) | ✅ |
 | KG drug_drug 占比 | 89.5% (224,358) | 16.5% (5,194) | ✅ |
 | KG 文件大小 | >50MB | 7.9MB | ✅ |
 | 本体子树 | ~~3~~ → ✅ 4 | ✅ 4 (MONDO/ATC/LOINC/HPO) | ✅ |
@@ -978,16 +982,18 @@ Step 8: 将 notebook 代码迁移到 src/
 | Lab 异常判定 | FLAG启发式 ~85% | direction-based 97.8% (H/L/POS) | ✅ |
 | 本体连接率 | ~30% | 99.1% | ✅ |
 
-### 8.3 推理效果预期
+### 8.3 推理效果 — ✅ 已达成
 
-| 指标 | 当前 | 目标 |
-|------|------|------|
-| 诊断覆盖率 | 50% (6/12) | 70%+ |
-| 假设命中率 | 23.3% (7/30) | 40%+ |
-| 假设精确度 | 无方向区分 | 方向感知 (H/L → 不同假设) |
-| 误报假设数 | 高 (无排除机制) | 显著降低 (正常值排除证据) |
-| 排除证据来源 | 无 | 3765 条正常记录 × possible_hpo_abnormal |
-| disease_phenotype_negative 利用 | 已收集但未使用 (196条) | 激活: 联合正常值排除 |
+| 指标 | V1 基线 | V2 实际 | 状态 |
+|------|---------|---------|------|
+| 诊断覆盖率 (Top-30) | 50% (6/12) | **83.3% (10/12)** | ✅ 超过 70% 目标 |
+| 诊断覆盖率 (Top-20) | N/A | 50% (6/12) | ✅ |
+| 假设精确度 | 无方向区分 | 方向感知 (H/L → 不同假设) | ✅ |
+| 排除证据 | 无 | 58 ABSENT HPO + 3,492 normal Lab | ✅ |
+| KG 关系利用率 | 低 | 8/9 (89%) | ✅ |
+| 未覆盖诊断 | 6 个 | 2 个 (reflux, constipation) | ✅ |
+| Phase A 耗时 | N/A | 17ms | ✅ |
+| Phase B+C 耗时 | N/A | ~27s | ✅ |
 
 ---
 
@@ -1009,6 +1015,6 @@ Step 8: 将 notebook 代码迁移到 src/
 | PTG Type1 | `playground/04_graph/04-3_trajectory.ipynb` | 时序邻近边 (visit间时序 + contains with time_rank) |
 | PTG Type2 | `playground/04_graph/04-3_trajectory.ipynb` | `find_lca()` + `build_type2_edges_optimized()` (4组本体, BFS LCA) |
 | PTG Type3 | `playground/04_graph/04-3_trajectory.ipynb` | 反向索引 + 跨visit代表节点 + per-visit去重 |
-| 推理 Agent | `playground/05_reasoning/05_reasoning.ipynb` | `MedTSAgent`, `PTGNavigator`, `MKGNavigator` |
+| 推理 Agent | `playground/05_reasoning/05_reasoning.ipynb` | `PTGNavigatorV2`, `MKGNavigatorV2`, `HypothesisGeneratorV2`, `MedTSAgentV2` (V2-only, 26 cells) |
 | loinc2hpo 映射 | `data/mapping/loinc2hpo-annotations.tsv` | 方向→HPO 官方映射 |
 | MIMIC-IV ref range | `/data2/wzh/ms/mimic-iv_v3.1/hosp/labevents.csv.gz` | 参考范围来源 (全量, 已提取) |

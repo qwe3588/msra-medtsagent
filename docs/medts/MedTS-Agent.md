@@ -213,7 +213,7 @@ Step1: 确定当天患者的异常指标列表
 - **交互对象**：**MKG (PrimeKG)**
 - **Agent Instruction**：
     
-    > "Consult MKG to list top 3 distinct etiologies (causes) for Hypotension, considering the context of 'ICU patient'."
+    > "Consult MKG to list candidate etiologies (causes) for Hypotension, considering the context of 'ICU patient'. Return all plausible candidates ranked by specificity."
     > 
 - **MKG 返回**：[Sepsis(脓毒症), Heart Failure(心力衰竭), Drug Side Effect].
 - **生成的假设集合 $H_0$**：
