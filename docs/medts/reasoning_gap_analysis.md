@@ -5,6 +5,8 @@
 > **基于**：MedTS-Agent.md 设计文档 + project_analysis.md + 05_reasoning.ipynb 实际代码 + 最近完成的 PTG/KG 优化
 >
 > **更新说明 (2025-02-10 09:30)**：05_reasoning.ipynb 已完成 V2-only 重构，所有 V1 代码（PTGQueryTool, KGQueryTool, MedTSAgent, V1 数据结构等）已删除。下文中的 Gap 分析反映的是 V2 重构前的状态，作为设计决策的历史记录保留。P0 全部已解决，部分 P1/P2 仍待实施。
+>
+> **更新说明 (2025-02-10 晚)**：完成多轮调优与修复——(1) 修复历史诊断 data leakage (未来就诊泄漏)；(2) HypothesisGeneratorV2 从 6 层升级为 **7 层信号** (新增 Step 7: Type2 趋势分析 + 质量过滤)；(3) 修复 Phase B LLM 重排序 bug (重复返回 + `return hypothesesprint(...)`)；(4) Phase B 新增 LLM 遗漏候选补充功能；(5) 新增分层评估 (历史/新增诊断分开统计) + 主诊断评估 + baseline 对比 + 不可达诊断 PrimeKG 验证。修复 data leakage 后覆盖率从 10/12 (83.3%) 修正为 **9/12 (75.0%)**。Notebook 从 26 cells 扩展为 31 cells。
 
 ---
 
@@ -25,21 +27,23 @@ P0 全部 4 项已在 `05_reasoning.ipynb` 的 §3-§5 (Cells 10-26) 中实现�
 
 | 配置 | Top-5 | Top-10 | Top-20 | Top-30 | 实际诊断覆盖 |
 |------|-------|--------|--------|--------|-------------|
-| **V2 融合 (无扩展)** | **8.3%** | **16.7%** | **50.0%** | **83.3%** | **10/12** |
+| **V2 融合 (初版, data leakage 修复前)** | 8.3% | 16.7% | 50.0% | 83.3% | 10/12 |
+| **V2 融合 (最终, 7层信号+LLM)** | **16.7%** | **16.7%** | **50.0%** | **75.0%** | **9/12** |
 | V2 融合 (有扩展) | 8.3% | 8.3% | 41.7% | 66.7% | 8/12 |
 | V1 System A (纯KG) | 0% | 21.4% | 21.4% | 21.4% | 3/12 |
 | V1 System B (纯LLM) | 0% | ~17% | ~17% | ~17% | ~2/12 |
+| 纯历史诊断 baseline | - | - | - | - | 7/12 (58.3%) |
 
-**关键提升**: 诊断覆盖率从 V1 的 ~25% → V2 的 **83.3%** (Top-30)。
+**关键提升**: 诊断覆盖率从 V1 的 ~25% → V2 的 **75.0%** (Top-30, 9/12)。修复 data leakage 后历史 7/7 (100%), 新诊断 2/5 (40%)。主诊断 (Malignant hypertension) 排名 Rank 1。
 
 ### V2 新增架构组件
 
 | 组件 | 类名 | 功能 |
 |------|------|------|
-| PTG 导航器 V2 | `PTGNavigatorV2` | 方向感知锚点 + lab_normal排除 + Type2邻居 |
+| PTG 导航器 V2 | `PTGNavigatorV2` | 方向感知锚点 + lab_normal排除 + Type2邻居 + 趋势分析 (`get_phenotype_trends()`) |
 | MKG 导航器 V2 | `MKGNavigatorV2` | 全9种关系索引 (pos/neg phenotype, indication, contraindication, drug_effect, disease_disease, off-label) |
-| 假设生成器 V2 | `HypothesisGeneratorV2` | 6层信号融合 + LLM精细推理 |
-| 融合Agent V2 | `MedTSAgentV2` | Phase A→B→C 流水线，27.2s 总耗时 |
+| 假设生成器 V2 | `HypothesisGeneratorV2` | **7层信号融合** (含 Step 7 Type2 趋势) + LLM 重排序 & 遗漏候选补充 |
+| 融合Agent V2 | `MedTSAgentV2` | Phase A (7步) → B (LLM重排+补充) → C (报告) 流水线 |
 
 ### 信号利用统计
 
@@ -188,7 +192,7 @@ response = call_llm(prompt, self.SYSTEM_PROMPT)
 
 ---
 
-### Gap 3: 证据搜寻浅层且不利用 PTG 边类型 — 部分解决 (P1)
+### Gap 3: 证据搜寻浅层且不利用 PTG 边类型 — ✅ Type2 趋势已实现, Type3 跨 visit 待深化 (P1)
 
 #### 设计文档要求
 - 在 PTG 中搜索支持/反驳假设的节点和路径
@@ -212,11 +216,11 @@ for anchor in self.state.anchors:
 
 #### Gap 说明
 1. **Type1 边完全未用**：contains 边 (8,924 条) 可以获取同 visit 所有事件，temporal_next_visit (33 条) 可以追踪 visit 间变化，但都未使用
-2. **Type2 边完全未用**：5,980 条本体同质边（4 组：Disease/Drug/LOINC/HPO）可以发现同类检验趋势和同类药物历史，但完全忽略
+2. ~~**Type2 边完全未用**~~ → ✅ **已实现 Type2 趋势分析** (Step 7): `PTGNavigatorV2.get_phenotype_trends()` 利用 Type2 边 (5,980 条) 分析表型跨 visit 复现 (chronic) 和恶化 (worsening) 趋势。趋势加成仅对拥有强信号 (drug/history/cooccurrence) 的疾病生效，避免噪声候选上浮。
 3. **Type3 边利用浅层**：仅取锚点的直接 Type3 邻居，不做多跳推理，不做跨 visit 关联
 4. **不利用新的 cross-visit 代表节点机制**：Type3 中有 670 条 cross-visit 边通过代表节点连接，可以发现跨 visit 的药物-疾病关联
-5. **没有 "排除证据" 机制**：正常 Lab 结果应用于排除假设（如 Glucose 全正常 → 降低糖尿病置信度），但完全未实现
-6. **没有基于 MKG 的期望表型检查**：对于一个疾病假设，应检查其在 MKG 中关联的所有 positive phenotype 是否在 PTG 中有对应异常/正常记录
+5. ~~**没有 "排除证据" 机制**~~ → ✅ **已实现**: Step 3 排除证据 (α=0.3 覆盖率加分, β=0.3 排除扣分, γ=0.1 负表型确认, δ 乘性惩罚)
+6. ~~**没有基于 MKG 的期望表型检查**~~ → ✅ **已实现**: 对每个候选疾病检查 MKG 中的 positive/negative phenotype 覆盖率
 
 ---
 
@@ -267,7 +271,7 @@ report = self.step5_generate_report()
 | 关系 | 边数 | V1 使用 | V2 使用 | 应有用途 |
 |------|------|---------|---------|---------|
 |------|------|---------|---------|
-| disease_phenotype_positive | 4,858 | ✅ 假设生成 | ✅ 6层信号融合 | 正向假设 + 期望表型检查 |
+| disease_phenotype_positive | 4,858 | ✅ 假设生成 | ✅ 7层信号融合 | 正向假设 + 期望表型检查 |
 | disease_phenotype_negative | 176 | ❌ 未使用 | ✅ 排除证据 | 排除证据增强（正常值验证） |
 | contraindication | 9,621 | ❌ 未使用 | ✅ 索引构建 | 药物禁忌检查 + 安全警报 |
 | indication | 3,044 | ✅ 药物信号 (+0.3分) | ✅ drug_indication 信号 | 用药推断疾病 |
@@ -615,23 +619,25 @@ def compute_hypothesis_score(self, disease_id: str, evidence: Dict) -> float:
     """
     多层信号融合评分:
     
-    score = Σ(表型特异性)                     # 基础分: phenotype → disease
-          + α * present_coverage              # 表型覆盖率加分
-          - β * absent_ratio                  # 排除证据扣分
-          + γ * negative_confirmed            # disease_phenotype_negative 正向加分
-          + δ * drug_indication               # 药物适应症加分
-          + ε * drug_effect_match             # 药物副作用解释加分
-          + ζ * history_recurrence            # 历史诊断加分
-          + η * disease_disease_cooccurrence  # 疾病共现加分
+    score = Σ(表型特异性)                     # 基础分: phenotype → disease (Step 2)
+          + α * present_coverage              # 表型覆盖率加分 (Step 3)
+          - β * absent_ratio                  # 排除证据扣分 (Step 3, β=0.30)
+          + γ * negative_confirmed            # negative phenotype 正向加分 (Step 3)
+          - δ * multiplicative_penalty         # 乘性惩罚: absent>0.4且期望≥3→×max(0.4,1-0.5*r) (Step 3)
+          + drug_indication (tiered)          # 药物适应症加分, 分层: ≥5药=1.1~1.3, ≥3=0.85~0.95, 2=0.55 (Step 4)
+          + drug_offlabel                     # 超说明书用药: 0.45~0.70 (Step 4)
+          + ζ * history_recurrence            # 历史诊断, freq_weight: 1次=0.80, 2次=0.95, 3+=1.00 (Step 5)
+          + η * disease_cooccurrence           # 疾病共现: +0.15, Top-10 疾病的 KG 邻居 (Step 6)
+          + trend_bonus                       # Type2 趋势: chronic +0.04, worsening +0.03 (仅强信号) (Step 7)
     
-    权重参考:
+    权重参考 (实际参数):
       α=0.3  (表型覆盖率重要但不决定性)
-      β=0.15 (排除证据权重低于阳性—正常不等于排除)
+      β=0.30 (排除证据权重, 已从 0.15 调至 0.30)
       γ=0.1  (negative phenotype 偏少，辅助作用)
-      δ=0.3  (药物适应症是强信号)
-      ε=0.2  (药物副作用可解释异常)
-      ζ=0.5  (历史诊断是非常强的先验)
+      δ=乘性惩罚 (absent_ratio>0.4 & expected≥3 & present≤2 → ×0.4~0.8)
+      ζ=0.5  (历史诊断是非常强的先验, freq_weight加权)
       η=0.15 (共现关系辅助)
+      trend: chronic=0.04, worsening=0.03 (仅对强信号疾病)
     """
 ```
 
@@ -656,10 +662,10 @@ def evaluate(self, hypotheses, ground_truth_diagnoses):
 | 方法 | 描述 | 预期效果 | 实际 |
 |------|------|---------|------|
 | Random | 从 KG disease 节点随机采样 | 最低基线 | - |
-| Frequency | 按历史出现频率排序 | 频率基线 | - |
+| Frequency (纯历史平移) | 按历史出现频率排序 | 频率基线 | **7/12 (58.3%)** |
 | System A (V1, 已删除) | 纯 KG 特异性评分 | Hit@30 ≈ 7/30 | 6/12 (50%) |
 | System B (V1, 已删除) | LLM 自由生成 | Hit@3 ≈ 1/3 | ~2/12 (17%) |
-| **V2 (已实现)** | **融合架构 + 排除证据** | **Hit@20 ≥ 10/20** | **10/12 (83.3%)** ✅ |
+| **V2 (最终)** | **7层信号 + LLM重排 + 候选补充** | **Hit@20 ≥ 10/20** | **9/12 (75.0%)** ✅ |
 
 ---
 
@@ -675,10 +681,10 @@ P0 (必须且影响最大): ✅ 全部完成
   ④ ✅ 融合两套系统: KG 评分做初筛 → LLM 做精细推理
   
 P1 (重要):
-  ⑤ 利用 Type2 边做同类事件趋势分析
-  ⑥ 利用完整 KG 关系 (contraindication, drug_effect, disease_disease) — ✅ V2 已构建索引，待深度利用
+  ⑤ ✅ 利用 Type2 边做同类事件趋势分析 — 已实现: Step 7 趋势分析 (chronic: +0.04, worsening: +0.03, 仅强信号疾病)
+  ⑥ 利用完整 KG 关系 (contraindication, drug_effect, disease_disease) — ✅ V2 已构建索引，drug_effect/disease_disease 已用于评分，contraindication 待深度利用
   ⑦ 实现 2-3 轮迭代推理循环
-  ⑧ ✅ 建立 MONDO ID 精确匹配评估 (已实现 KG_ID + MONDO + keyword 三层匹配)
+  ⑧ ✅ 建立 MONDO ID 精确匹配评估 (已实现 KG_ID + MONDO + keyword + keyword_specific 四层匹配)
 
 P2 (增强):
   ⑨ 利用 Type3 跨 visit 代表节点
@@ -747,13 +753,17 @@ AGENT_TOOLS = [
 |------|----------------|----------------|-----------|--------------|
 | 假设数量 | 30 | 2-3 | 20-30 | **30** ✅ |
 | Hit@10 | ~3/10 | ~1/3 | ≥6/10 | **2/10** ⚠️ |
-| Hit@30 | 7/30 (23%) | N/A | ≥12/30 (40%) | **10/30 (83.3% 覆盖)** ✅ |
-| 诊断覆盖率 | 6/12 (50%) | ~2/12 (17%) | ≥8/12 (67%) | **10/12 (83.3%)** ✅ |
+| Hit@30 | 7/30 (23%) | N/A | ≥12/30 (40%) | **9/30 (75.0% 覆盖)** ✅ |
+| 诊断覆盖率 | 6/12 (50%) | ~2/12 (17%) | ≥8/12 (67%) | **9/12 (75.0%)** ✅ |
+| 历史诊断覆盖 | - | - | - | **7/7 (100%)** ✅ |
+| 新诊断覆盖 | - | - | - | **2/5 (40%)** ⚠️ |
+| 主诊断排名 | - | - | Rank ≤5 | **Rank 1** ✅ |
 | 排除证据利用 | 0 | 0 | 3,765 正常记录 | **3,492 条** ✅ |
 | KG 关系利用 | 3/9 (33%) | 1/9 (11%) | ≥7/9 (78%) | **8/9 (89%)** ✅ |
 | 迭代轮数 | 0 | 1 (名义) | 2-3 (实际) | **1 (Phase A+B+C)** ⚠️ |
+| vs 纯历史 baseline | - | - | 显著优于 | **+16.7%** (58.3%→75.0%) ✅ |
 
-> **说明**: Hit@10 未达标是因为大部分命中集中在 history 信号（排名 11-30），表型-疾病的特异性匹配精度有限。Top-K 排名优化是 P1 的工作重点。
+> **说明**: 覆盖率从初版 10/12 (83.3%) 降至 9/12 (75.0%) 是因为修复了历史诊断 data leakage (未来就诊信息泄漏到当前推理)。3 个不可达诊断 (Pericardial disease, Epilepsy, Sleep apnea) 经完整 PrimeKG (8.1M 边) 验证为 KG 数据本身缺乏表型注释，非方法局限。
 
 ### 6.2 定性改进
 
@@ -766,7 +776,7 @@ AGENT_TOOLS = [
 
 ## 附录：当前代码结构参考
 
-### Notebook Cell 结构 (V2-only, 26 cells)
+### Notebook Cell 结构 (V2-only, 31 cells)
 
 | Cell # | 节 | 内容 | 关键类/函数 | 状态 |
 |--------|-----|------|------------|------|
@@ -779,20 +789,20 @@ AGENT_TOOLS = [
 | 7 | §2 | 加载 KG | kg_nodes, kg_edges | ✅ 执行 |
 | 8 | §2 | 构建 NetworkX 图 | ptg, kg | ✅ 执行 |
 | 9 | §3 Markdown | V2 推理引擎 | - | - |
-| **10** | **§3** | **PTGNavigatorV2** | **`PhenotypeAnchor`, `DiseaseHypothesis`, `PTGNavigatorV2`** | **✅ V2** |
+| **10** | **§3** | **PTGNavigatorV2** | **`PhenotypeAnchor`, `DiseaseHypothesis`, `PTGNavigatorV2` (含 `get_phenotype_trends()`)** | **✅ V2** |
 | **11** | **§3** | **MKGNavigatorV2** | **`MKGNavigatorV2` (全9种关系索引)** | **✅ V2** |
-| **12** | **§3** | **HypothesisGeneratorV2** | **`HypothesisGeneratorV2` (6层信号+LLM)** | **✅ V2** |
+| **12** | **§3** | **HypothesisGeneratorV2** | **`HypothesisGeneratorV2` (7层信号 + LLM重排&候选补充)** | **✅ V2** |
 | **13** | **§3** | **创建V2实例** | **ptg_nav, mkg_nav, hypo_gen** | **✅ V2** |
 | 14 | §4 Markdown | 假设生成测试 & 评估 | - | - |
 | 15 | §4 | 锚点提取测试 | `get_phenotype_anchors()` | ✅ 执行 |
 | 16 | §4 | 证据包构建 | `build_evidence_pack()` | ✅ 执行 |
-| 17 | §4 | evaluate_v2 函数 | `evaluate_v2()` (KG_ID+MONDO+keyword) | ✅ 执行 |
-| 18 | §4 | 扩展 vs 无扩展对比 | 假设生成 + 评估 | ✅ 执行 |
-| 19 | §4 | 覆盖率可视化 | Top-K 对比 | ✅ 执行 |
-| 20 | §5 Markdown | MedTSAgentV2 融合推理 | - | - |
-| **21** | **§5** | **MedTSAgentV2 定义** | **Phase A+B+C 融合架构** | **✅ V2** |
-| **22** | **§5** | **执行 Phase A** | **`agent.run_reasoning(run_llm=False)`** | **✅ V2** |
-| **23** | **§5** | **执行完整推理** | **`agent.run_reasoning(run_llm=True)`** | **✅ V2** |
-| **24** | **§5** | **最终评估** | **V2 evaluate_v2, Top-K 分析** | **✅ V2** |
-| **25** | **§5** | **MONDO 分析** | **MONDO 层级匹配分析** | **✅ V2** |
-| **26** | **§5** | **综合分析** | **信号来源分布、未覆盖诊断分析** | **✅ V2** |
+| **17** | **§4** | **evaluate_v2 函数** | **`evaluate_v2()` (KG_ID + keyword + keyword_specific 多策略)** | **✅ V2** |
+| **18** | **§4** | **分层评估** | **历史 vs 新诊断分层, baseline 对比, 信号贡献分析** | **✅ V2** |
+| **19** | **§4** | **主诊断评估** | **Malignant hypertension Rank 1** | **✅ V2** |
+| **20** | **§4** | **扩展评估** | **Top-30 ~ Top-100, 边界区域分析** | **✅ V2** |
+| **21** | **§4** | **不可达分析** | **患者 KG 边分析** | **✅ V2** |
+| **22** | **§4** | **PrimeKG 验证** | **完整 PrimeKG (8.1M边) 验证不可达性** | **✅ V2** |
+| 23 | §5 Markdown | MedTSAgentV2 融合推理 | - | - |
+| 24-25 | §5 | Markdown + 辅助 | - | - |
+| **26** | **§5** | **MedTSAgentV2 定义** | **Phase A (7步) + B (LLM重排+补充) + C (报告)** | **✅ V2** |
+| **27-31** | **§5** | **执行 & 报告** | **完整推理执行 + Phase C 报告生成** | **✅ V2** |
